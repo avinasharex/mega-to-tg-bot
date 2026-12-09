@@ -34,6 +34,13 @@ API_HASH = os.getenv("API_HASH")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = os.getenv("ADMIN_ID")
 
+# Default auto-sync cooldown: 5 ghante (Railway Variables me AUTO_SYNC_HOURS se change kar sakte hain)
+try:
+    AUTO_SYNC_HOURS = float(os.getenv("AUTO_SYNC_HOURS", "5"))
+except ValueError:
+    AUTO_SYNC_HOURS = 5.0
+AUTO_SYNC_SECONDS = int(AUTO_SYNC_HOURS * 3600)
+
 if not all([API_ID, API_HASH, BOT_TOKEN, ADMIN_ID]):
     print("❌ Error: .env file me API_ID, API_HASH, BOT_TOKEN, ya ADMIN_ID missing hai!")
     sys.exit(1)
@@ -69,12 +76,15 @@ class TaskCancelledError(Exception):
     pass
 
 
+class Quota509Error(Exception):
+    pass
+
+
 def esc(text) -> str:
     return html.escape(str(text))
 
 
 def normalize_mega_url(url: str) -> str:
-    """MEGA link ko compare karne ke liye normalize karta hai (trailing slash / domain difference handle)."""
     u = url.strip()
     if "://" not in u:
         u = "https://" + u
@@ -91,6 +101,15 @@ def format_bytes(size: float) -> str:
             return f"{size:.1f} {unit}"
         size /= 1024.0
     return f"{size:.1f} PB"
+
+
+def format_duration(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    hrs, rem = divmod(secs, 3600)
+    mins, _ = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs}h {mins}m"
+    return f"{max(1, mins)}m"
 
 
 def make_progress_bar(pct: float, length: int = 12) -> str:
@@ -140,7 +159,13 @@ def set_global_caption(new_caption: str):
     save_data(data)
 
 
-def update_task_state(task_id: int, status: str = None, uploaded_list: set = None):
+def update_task_state(
+    task_id: int,
+    status: str = None,
+    uploaded_list: set = None,
+    resume_at: float | None = None,
+    clear_resume: bool = False
+):
     if task_id in deleted_tasks:
         return
     data = load_data()
@@ -150,19 +175,33 @@ def update_task_state(task_id: int, status: str = None, uploaded_list: set = Non
                 t["status"] = status
             if uploaded_list is not None:
                 t["uploaded"] = sorted(list(uploaded_list))
+            if clear_resume:
+                t.pop("resume_at", None)
+            elif resume_at is not None:
+                t["resume_at"] = resume_at
             break
     save_data(data)
 
 
-async def cleanup_task_dir(task_id: int):
-    target = DOWNLOAD_DIR / f"task_{task_id}"
+def schedule_auto_sync(task_id: int, uploaded_list: set = None) -> float:
+    resume_ts = time.time() + AUTO_SYNC_SECONDS
+    update_task_state(
+        task_id,
+        status="quota_paused",
+        uploaded_list=uploaded_list,
+        resume_at=resume_ts
+    )
+    return resume_ts
+
+
+async def cleanup_dir_async(target: Path):
     for _ in range(6):
         if not target.exists():
             return
         shutil.rmtree(target, ignore_errors=True)
         if not target.exists():
             return
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.4)
 
 
 async def safe_edit(msg, text: str, reply_markup=None):
@@ -224,22 +263,22 @@ async def verify_channel_access(channel_id: int) -> tuple[bool, str]:
     return True, chat.title or str(channel_id)
 
 
-def get_mega_command(mega_url: str, target_folder: str) -> list[str]:
+def get_megatools_base_cmd() -> list[str]:
     if os.name == "nt":
         local_megatools = BASE_DIR / "megatools.exe"
         local_megadl = BASE_DIR / "megadl.exe"
         if local_megatools.exists():
-            return [str(local_megatools), "dl", "--path", target_folder, mega_url]
+            return [str(local_megatools), "dl"]
         if local_megadl.exists():
-            return [str(local_megadl), "--path", target_folder, mega_url]
+            return [str(local_megadl)]
 
     if shutil.which("megatools"):
-        return ["megatools", "dl", "--path", target_folder, mega_url]
+        return ["megatools", "dl"]
     if shutil.which("megadl"):
-        return ["megadl", "--path", target_folder, mega_url]
+        return ["megadl"]
 
     raise RuntimeError(
-        "megatools nahi mila! Windows par megatools.exe project folder me rakhein, ya Linux par 'sudo apt install megatools' chalayein."
+        "megatools nahi mila! Windows par megatools.exe project folder me rakhein, ya Linux par 'apt install megatools' chalayein."
     )
 
 
@@ -253,75 +292,208 @@ def get_folder_stats(folder: str) -> tuple[int, int]:
             fp = os.path.join(root, f)
             try:
                 total_size += os.path.getsize(fp)
-                if not f.startswith(".megatools"):
+                if not f.startswith(".megatools") and not f.startswith(".megatmp"):
                     file_count += 1
             except OSError:
                 pass
     return file_count, total_size
 
 
-async def monitor_mega_download(task_id: int, target_folder: str, status_msg, stop_event: asyncio.Event):
-    start_time = time.time()
-    while not stop_event.is_set():
-        await asyncio.sleep(2.5)
-        if stop_event.is_set() or task_id in cancelled_tasks or task_id in deleted_tasks:
-            break
-
-        f_count, total_bytes = get_folder_stats(target_folder)
-        elapsed = max(time.time() - start_time, 0.1)
-        speed = total_bytes / elapsed
-
-        task_live_status[task_id] = f"⬇️ Downloading: {f_count} files ({format_bytes(total_bytes)})"
-
-        text = (
-            f"⬇️ <b>Task #{task_id} — MEGA Download Chal Raha Hai</b>\n\n"
-            f"📁 Files Downloaded: <b>{f_count}</b>\n"
-            f"📦 Downloaded Size: <code>{format_bytes(total_bytes)}</code>\n"
-            f"⚡ Avg Speed: <code>{format_bytes(speed)}/s</code>"
-        )
-        await safe_edit(status_msg, text, reply_markup=get_task_controls(task_id))
+def kill_process_safe(proc):
+    if proc and proc.returncode is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
-async def download_from_mega(task_id: int, mega_url: str, target_folder: str, status_msg=None) -> bool:
+async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[str, str]]:
+    """
+    `megatools dl --list <mega_url>` chalata hai (0 MB download quota use hota hai).
+    """
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
 
-    os.makedirs(target_folder, exist_ok=True)
-    cmd = get_mega_command(mega_url, target_folder)
-
-    process = await asyncio.create_subprocess_exec(
+    cmd = get_megatools_base_cmd() + ["--list", mega_url]
+    proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE
     )
-    running_processes[task_id] = process
-
-    stop_event = asyncio.Event()
-    monitor_task = asyncio.create_task(monitor_mega_download(task_id, target_folder, status_msg, stop_event))
-
+    running_processes[task_id] = proc
     try:
-        _, stderr = await process.communicate()
+        stdout, stderr = await proc.communicate()
     finally:
-        stop_event.set()
-        monitor_task.cancel()
         running_processes.pop(task_id, None)
 
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
 
-    has_existing_files = any(files for _, _, files in os.walk(target_folder))
-    if process.returncode != 0 and not has_existing_files:
-        print(f"MEGA Download Error: {stderr.decode(errors='ignore')}")
-        return False
-    return True
+    out_text = stdout.decode(errors="ignore")
+    err_text = stderr.decode(errors="ignore")
+
+    if "509" in err_text.lower() or "bandwidth" in err_text.lower() or "over quota" in err_text.lower():
+        raise Quota509Error("MEGA IP bandwidth limit (~5 GB) abhi active hai.")
+
+    items = []
+    for raw_line in out_text.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("http") or " " not in line:
+            continue
+        item_link, rel_path = line.split(" ", 1)
+        rel_path = rel_path.strip().replace("\\", "/")
+        if not rel_path or rel_path.endswith("/"):
+            continue
+        items.append((item_link.strip(), rel_path))
+
+    if not items:
+        err_msg = err_text.strip() or out_text.strip() or "Folder khali hai ya link invalid/private hai"
+        raise RuntimeError(err_msg[:300])
+
+    return items
 
 
-def is_allowed_file(filename: str, media_type: str) -> str | None:
+async def download_single_file(
+    task_id: int,
+    file_url: str,
+    target_dir: str,
+    file_label: str,
+    file_idx: int,
+    total_files: int,
+    status_msg=None
+) -> str:
+    """
+    Sirf 1 file download karta hai. Agar HTTP 509 aaye ya 45s stall ho toh Quota509Error raise karta hai.
+    """
+    if task_id in cancelled_tasks or task_id in deleted_tasks:
+        raise TaskCancelledError()
+
+    os.makedirs(target_dir, exist_ok=True)
+    cmd = get_megatools_base_cmd() + ["--path", target_dir, file_url]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE
+    )
+    running_processes[task_id] = proc
+
+    stop_event = asyncio.Event()
+    hit_509 = False
+    stalled = False
+    stderr_lines = []
+
+    async def watch_stderr():
+        nonlocal hit_509
+        while not stop_event.is_set():
+            try:
+                line = await proc.stderr.readline()
+            except Exception:
+                break
+            if not line:
+                break
+            decoded = line.decode(errors="ignore").strip()
+            if decoded:
+                stderr_lines.append(decoded)
+                low = decoded.lower()
+                if "509" in low or "bandwidth" in low or "over quota" in low:
+                    hit_509 = True
+                    kill_process_safe(proc)
+                    break
+
+    async def monitor_single_dl():
+        nonlocal stalled
+        start_t = time.time()
+        last_bytes = -1
+        last_growth = time.time()
+
+        while not stop_event.is_set():
+            await asyncio.sleep(2.5)
+            if stop_event.is_set() or task_id in cancelled_tasks or task_id in deleted_tasks:
+                break
+
+            _, cur_bytes = get_folder_stats(target_dir)
+            now = time.time()
+
+            if cur_bytes > last_bytes:
+                last_bytes = cur_bytes
+                last_growth = now
+            elif (now - last_growth) >= 45:
+                stalled = True
+                kill_process_safe(proc)
+                break
+
+            speed = cur_bytes / max(now - start_t, 0.1)
+            task_live_status[task_id] = f"⬇️ File {file_idx}/{total_files} ({format_bytes(cur_bytes)})"
+
+            text = (
+                f"⬇️ <b>Task #{task_id}</b> | Downloading <b>{file_idx}/{total_files}</b>\n"
+                f"📄 <code>{esc(file_label)}</code>\n\n"
+                f"📦 Downloaded: <code>{format_bytes(cur_bytes)}</code>\n"
+                f"⚡ Speed: <code>{format_bytes(speed)}/s</code>"
+            )
+            await safe_edit(status_msg, text, reply_markup=get_task_controls(task_id))
+
+    t_err = asyncio.create_task(watch_stderr())
+    t_mon = asyncio.create_task(monitor_single_dl())
+
+    try:
+        await proc.wait()
+    finally:
+        stop_event.set()
+        t_err.cancel()
+        t_mon.cancel()
+        running_processes.pop(task_id, None)
+
+    if task_id in cancelled_tasks or task_id in deleted_tasks:
+        raise TaskCancelledError()
+
+    for root, _, files in os.walk(target_dir):
+        for f in files:
+            if not f.startswith(".megatools") and not f.startswith(".megatmp"):
+                return os.path.join(root, f)
+
+    if hit_509:
+        raise Quota509Error("MEGA free IP bandwidth limit (~5 GB) hit ho gayi hai.")
+
+    if stalled:
+        raise Quota509Error("Download 45s se stall ho gaya (MEGA free IP limit ya network block).")
+
+    err_msg = " | ".join(stderr_lines[-2:]) if stderr_lines else "File download failed"
+    raise RuntimeError(err_msg[:250])
+
+
+def is_real_image_header(file_path: str) -> bool:
+    try:
+        with open(file_path, "rb") as f:
+            header = f.read(32)
+        if header.startswith(b"\xff\xd8\xff"):
+            return True
+        if header.startswith(b"\x89PNG\r\n\x1a\n"):
+            return True
+        if header.startswith((b"GIF87a", b"GIF89a")):
+            return True
+        if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+            return True
+        if header.startswith(b"BM"):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def filter_ext_by_media_type(filename: str, media_type: str) -> str | None:
     ext = Path(filename).suffix.lower()
-    if media_type in ("video", "both") and ext in VIDEO_EXTS:
-        return "video"
-    if media_type in ("image", "both") and ext in IMAGE_EXTS:
-        return "image"
+    mt = (media_type or "").strip().lower()
+    if mt == "video":
+        return "video" if ext in VIDEO_EXTS else None
+    if mt == "image":
+        return "image" if ext in IMAGE_EXTS else None
+    if mt == "both":
+        if ext in VIDEO_EXTS:
+            return "video"
+        if ext in IMAGE_EXTS:
+            return "image"
     return None
 
 
@@ -357,7 +529,6 @@ def make_progress_callback(task_id: int, file_idx: int, total_files: int, file_n
 
         task_live_status[task_id] = f"📤 File {file_idx}/{total_files} — {pct:.1f}% ({format_bytes(speed)}/s)"
 
-        # Chhoti files par rapid FloodWait rokne ke liye sirf >5MB files par 100% edit force karein
         is_final_big = (current >= total and total > 5 * 1024 * 1024)
         if now - last_edit < 2.2 and not is_final_big:
             return
@@ -365,7 +536,7 @@ def make_progress_callback(task_id: int, file_idx: int, total_files: int, file_n
 
         bar = make_progress_bar(pct)
         text = (
-            f"📤 <b>Task #{task_id}</b> | File <b>{file_idx}/{total_files}</b>\n"
+            f"📤 <b>Task #{task_id}</b> | Uploading <b>{file_idx}/{total_files}</b>\n"
             f"📄 <code>{esc(file_name)}</code>\n\n"
             f"<code>[{bar}]</code> <b>{pct:.1f}%</b>\n"
             f"📦 <code>{format_bytes(current)}</code> / <code>{format_bytes(total)}</code>\n"
@@ -428,10 +599,10 @@ async def process_task(task: dict, status_msg=None):
     if status_msg:
         active_status_msg_ids.add(status_msg.id)
 
-    task_live_status[task_id] = "⏳ Starting..."
+    task_live_status[task_id] = "🔍 Scanning MEGA folder..."
     sent_count = 0
     uploaded_list = set()
-    task_dir = str(DOWNLOAD_DIR / f"task_{task_id}")
+    task_root_dir = DOWNLOAD_DIR / f"task_{task_id}"
 
     try:
         data = load_data()
@@ -440,57 +611,46 @@ async def process_task(task: dict, status_msg=None):
         mega_url = current_task["mega_url"]
         channel_id = int(current_task["channel_id"])
         media_type = current_task["media_type"]
-        # Cross-platform path normalization (\ -> /)
         uploaded_list = {p.replace("\\", "/") for p in current_task.get("uploaded", [])}
 
         ok, info = await verify_channel_access(channel_id)
         if not ok:
-            update_task_state(task_id, status="failed")
+            update_task_state(task_id, status="failed", clear_resume=True)
             await safe_edit(status_msg, f"<b>Task #{task_id} Rok Diya Gaya:</b>\n\n{info}")
             return
 
-        update_task_state(task_id, status="running")
+        update_task_state(task_id, status="running", clear_resume=True)
 
         await safe_edit(
             status_msg,
-            f"⏳ <b>Task #{task_id}</b>: MEGA se connect ho raha hai...\n"
+            f"🔍 <b>Task #{task_id}</b>: MEGA folder scan ho raha hai (0 MB bandwidth)...\n"
             f"• Channel: <b>{esc(info)}</b> (<code>{channel_id}</code>)\n"
-            f"<i>(Pehle se uploaded: {len(uploaded_list)} files)</i>",
+            f"• Filter: <b>{media_type.upper()}</b>",
             reply_markup=get_task_controls(task_id)
         )
 
-        success = await download_from_mega(task_id, mega_url, task_dir, status_msg=status_msg)
-        if not success:
-            update_task_state(task_id, status="failed")
-            await safe_edit(
-                status_msg,
-                f"❌ <b>Task #{task_id}</b>: MEGA download fail ho gaya. Link public hai ya nahi check karein."
-            )
-            return
+        # Step 1: Bina download kiye poore folder ki file list aur individual links nikalein
+        all_items = await list_mega_items(task_id, mega_url)
 
-        pending_files = []
-        for root, _, files in os.walk(task_dir):
-            for file_name in files:
-                if file_name.startswith(".megatools"):
-                    continue
-                full_path = os.path.join(root, file_name)
-                rel_path = os.path.relpath(full_path, task_dir).replace("\\", "/")
-                if rel_path in uploaded_list:
-                    continue
-                kind = is_allowed_file(file_name, media_type)
-                if kind:
-                    pending_files.append((rel_path, full_path, file_name, kind))
+        pending_items = []
+        for item_url, rel_path in all_items:
+            if rel_path in uploaded_list:
+                continue
+            kind = filter_ext_by_media_type(rel_path, media_type)
+            if kind:
+                pending_items.append((item_url, rel_path, kind))
 
-        pending_files.sort(key=lambda x: x[0])
-        total_pending = len(pending_files)
+        pending_items.sort(key=lambda x: x[1])
+        total_pending = len(pending_items)
 
         if total_pending == 0:
-            update_task_state(task_id, status="completed", uploaded_list=uploaded_list)
-            asyncio.create_task(cleanup_task_dir(task_id))
+            update_task_state(task_id, status="completed", uploaded_list=uploaded_list, clear_resume=True)
+            await cleanup_dir_async(task_root_dir)
             await safe_edit(
                 status_msg,
-                f"✅ <b>Task #{task_id} Up-to-Date!</b>\n"
-                f"• Koi nayi matching ({media_type.upper()}) file nahi mili.\n"
+                f"✅ <b>Task #{task_id} Complete!</b>\n"
+                f"• Total files scanned: <b>{len(all_items)}</b>\n"
+                f"• Upload karne ke liye koi nayi <b>{media_type.upper()}</b> file nahi bachi.\n"
                 f"• Total uploaded: <b>{len(uploaded_list)}</b>",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("📋 All Tasks", callback_data="open_tasks_panel")]
@@ -498,67 +658,108 @@ async def process_task(task: dict, status_msg=None):
             )
             return
 
-        for idx, (rel_path, file_path, file_name, kind) in enumerate(pending_files, start=1):
+        # Step 2: 1-by-1 Download -> Upload -> Delete Loop
+        for idx, (item_url, rel_path, kind) in enumerate(pending_items, start=1):
             if task_id in cancelled_tasks or task_id in deleted_tasks:
                 raise TaskCancelledError()
 
-            global_cap = get_global_caption()
-            file_size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
-            final_caption = build_final_caption(global_cap, file_name, file_size)
-            task_live_status[task_id] = f"📤 File {idx}/{total_pending} — 0.0%"
-
-            progress_cb = make_progress_callback(task_id, idx, total_pending, file_name, status_msg)
-            await safe_edit(
-                status_msg,
-                f"📤 <b>Task #{task_id}</b> | File <b>{idx}/{total_pending}</b>\n"
-                f"📄 <code>{esc(file_name)}</code>\n\n"
-                f"<code>[{make_progress_bar(0)}]</code> <b>0.0%</b>\n"
-                f"📦 <code>0.0 B</code> / <code>{format_bytes(file_size)}</code>",
-                reply_markup=get_task_controls(task_id)
-            )
+            file_name = Path(rel_path).name
+            item_dir = task_root_dir / f"item_{idx}"
+            await cleanup_dir_async(item_dir)
 
             try:
-                await upload_media_file(channel_id, file_path, final_caption, kind, progress_cb)
+                downloaded_path = await download_single_file(
+                    task_id=task_id,
+                    file_url=item_url,
+                    target_dir=str(item_dir),
+                    file_label=file_name,
+                    file_idx=idx,
+                    total_files=total_pending,
+                    status_msg=status_msg
+                )
+
+                # Agar VIDEO mode selected hai aur file ke andar fake .mp4 image header hai toh skip karein
+                if media_type == "video" and is_real_image_header(downloaded_path):
+                    uploaded_list.add(rel_path)
+                    update_task_state(task_id, status="running", uploaded_list=uploaded_list)
+                    await cleanup_dir_async(item_dir)
+                    continue
+
+                global_cap = get_global_caption()
+                file_size = os.path.getsize(downloaded_path)
+                final_caption = build_final_caption(global_cap, file_name, file_size)
+                task_live_status[task_id] = f"📤 File {idx}/{total_pending} — 0.0%"
+
+                progress_cb = make_progress_callback(task_id, idx, total_pending, file_name, status_msg)
+                await safe_edit(
+                    status_msg,
+                    f"📤 <b>Task #{task_id}</b> | Uploading <b>{idx}/{total_pending}</b>\n"
+                    f"📄 <code>{esc(file_name)}</code>\n\n"
+                    f"<code>[{make_progress_bar(0)}]</code> <b>0.0%</b>\n"
+                    f"📦 <code>0.0 B</code> / <code>{format_bytes(file_size)}</code>",
+                    reply_markup=get_task_controls(task_id)
+                )
+
+                try:
+                    await upload_media_file(channel_id, downloaded_path, final_caption, kind, progress_cb)
+                except FloodWait as e:
+                    await asyncio.sleep(e.value)
+                    if task_id in cancelled_tasks or task_id in deleted_tasks:
+                        raise TaskCancelledError()
+                    await upload_media_file(channel_id, downloaded_path, final_caption, kind, progress_cb)
+
                 uploaded_list.add(rel_path)
                 update_task_state(task_id, status="running", uploaded_list=uploaded_list)
                 sent_count += 1
+
+                # Upload hote hi local disk se file turant delete karein
+                await cleanup_dir_async(item_dir)
                 await asyncio.sleep(1.5)
 
             except (TaskCancelledError, asyncio.CancelledError):
                 raise TaskCancelledError()
-            except (PeerIdInvalid, ChannelPrivate, ChatWriteForbidden, UserNotParticipant) as perm_err:
-                update_task_state(task_id, status="failed", uploaded_list=uploaded_list)
+            except Quota509Error as q_err:
+                await cleanup_dir_async(item_dir)
+                resume_ts = schedule_auto_sync(task_id, uploaded_list=uploaded_list)
+                wait_str = format_duration(resume_ts - time.time())
+                remaining_after = total_pending - (idx - 1)
                 await safe_edit(
                     status_msg,
-                    f"❌ <b>Task #{task_id} Upload Failed (Channel Permission Issue)</b>\n"
-                    f"• Error: <code>{esc(perm_err)}</code>\n"
-                    f"• Channel: <code>{channel_id}</code>\n\n"
-                    f"Bot ko is channel me Admin banakar <code>/sync</code> chalayein (downloaded files safe hain)."
+                    f"⏸️ <b>Task #{task_id} — Auto-Sync Scheduled (~5 GB Limit)</b>\n\n"
+                    f"⚠️ {esc(q_err)}\n"
+                    f"• Is batch me uploaded: <b>{sent_count}</b> files\n"
+                    f"• Total uploaded so far: <b>{len(uploaded_list)}</b> files\n"
+                    f"• Baaki pending: <b>{remaining_after}</b> files\n\n"
+                    f"🤖 <b>Auto-Sync Active:</b> Bot khud <b>{wait_str}</b> baad yahin se upload resume karega (aapko kuch dabane ki zaroorat nahi).",
+                    reply_markup=InlineKeyboardMarkup([
+                        [
+                            InlineKeyboardButton("▶️ Sync Now", callback_data=f"resume_task_{task_id}"),
+                            InlineKeyboardButton("⏹️ Off Auto-Sync", callback_data=f"stop_autosync_{task_id}")
+                        ],
+                        [InlineKeyboardButton("📋 All Tasks", callback_data="open_tasks_panel")]
+                    ])
                 )
                 return
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                if task_id in cancelled_tasks or task_id in deleted_tasks:
-                    raise TaskCancelledError()
-                try:
-                    await upload_media_file(channel_id, file_path, final_caption, kind, progress_cb)
-                    uploaded_list.add(rel_path)
-                    update_task_state(task_id, status="running", uploaded_list=uploaded_list)
-                    sent_count += 1
-                except (TaskCancelledError, asyncio.CancelledError):
-                    raise TaskCancelledError()
-                except Exception as retry_err:
-                    print(f"Retry failed for {file_name}: {retry_err}")
-            except Exception as e:
-                print(f"Upload failed for {file_name}: {e}")
+            except (PeerIdInvalid, ChannelPrivate, ChatWriteForbidden, UserNotParticipant) as perm_err:
+                update_task_state(task_id, status="failed", uploaded_list=uploaded_list, clear_resume=True)
+                await cleanup_dir_async(item_dir)
+                await safe_edit(
+                    status_msg,
+                    f"❌ <b>Task #{task_id} Channel Permission Error:</b>\n<code>{esc(perm_err)}</code>\n\n"
+                    f"Bot ko channel me Admin banakar <code>/sync</code> chalayein."
+                )
+                return
+            except Exception as file_err:
+                print(f"Skipping file {file_name} due to error: {file_err}")
+                await cleanup_dir_async(item_dir)
 
         if task_id not in deleted_tasks:
-            update_task_state(task_id, status="completed", uploaded_list=uploaded_list)
-        asyncio.create_task(cleanup_task_dir(task_id))
+            update_task_state(task_id, status="completed", uploaded_list=uploaded_list, clear_resume=True)
+        await cleanup_dir_async(task_root_dir)
 
         await safe_edit(
             status_msg,
-            f"✅ <b>Task #{task_id} Complete!</b>\n"
+            f"✅ <b>Task #{task_id} Poora Complete Ho Gaya!</b>\n"
             f"• Channel: <code>{channel_id}</code>\n"
             f"• Is session me uploaded: <b>{sent_count}</b>\n"
             f"• Total uploaded: <b>{len(uploaded_list)}</b>",
@@ -569,19 +770,42 @@ async def process_task(task: dict, status_msg=None):
 
     except (TaskCancelledError, asyncio.CancelledError):
         if task_id in deleted_tasks:
-            asyncio.create_task(cleanup_task_dir(task_id))
+            await cleanup_dir_async(task_root_dir)
             await safe_edit(status_msg, f"🗑️ <b>Task #{task_id}</b> ko rok kar permanently remove kar diya gaya.")
         else:
-            update_task_state(task_id, status="cancelled", uploaded_list=uploaded_list)
+            update_task_state(task_id, status="cancelled", uploaded_list=uploaded_list, clear_resume=True)
             await safe_edit(
                 status_msg,
                 f"🛑 <b>Task #{task_id} Stop Kar Diya Gaya!</b>\n"
-                f"• Total saved progress: <b>{len(uploaded_list)}</b> files\n\n"
-                f"<i>(Resume ya Remove karne ke liye niche Tasks button dabayein)</i>",
+                f"• Total saved progress: <b>{len(uploaded_list)}</b> files",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("📋 Manage Tasks", callback_data="open_tasks_panel")]
                 ])
             )
+    except Quota509Error as q_err:
+        resume_ts = schedule_auto_sync(task_id, uploaded_list=uploaded_list)
+        wait_str = format_duration(resume_ts - time.time())
+        await safe_edit(
+            status_msg,
+            f"⏸️ <b>Task #{task_id} — Auto-Sync Scheduled</b>\n\n"
+            f"⚠️ {esc(q_err)}\n"
+            f"🤖 Bot khud <b>{wait_str}</b> baad dobara try karega.",
+            reply_markup=InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("▶️ Sync Now", callback_data=f"resume_task_{task_id}"),
+                    InlineKeyboardButton("📋 All Tasks", callback_data="open_tasks_panel")
+                ]
+            ])
+        )
+    except Exception as fatal_err:
+        update_task_state(task_id, status="failed", uploaded_list=uploaded_list, clear_resume=True)
+        await safe_edit(
+            status_msg,
+            f"❌ <b>Task #{task_id} Error:</b>\n<code>{esc(fatal_err)}</code>",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📋 All Tasks", callback_data="open_tasks_panel")]
+            ])
+        )
     finally:
         active_tasks.discard(task_id)
         cancelled_tasks.discard(task_id)
@@ -590,20 +814,14 @@ async def process_task(task: dict, status_msg=None):
         if status_msg:
             active_status_msg_ids.discard(status_msg.id)
         if task_id in deleted_tasks:
-            asyncio.create_task(cleanup_task_dir(task_id))
+            await cleanup_dir_async(task_root_dir)
 
 
 def trigger_cancel(task_id: int) -> bool:
     if task_id not in active_tasks:
         return False
     cancelled_tasks.add(task_id)
-
-    proc = running_processes.get(task_id)
-    if proc and proc.returncode is None:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+    kill_process_safe(running_processes.get(task_id))
 
     aio_task = running_asyncio_tasks.get(task_id)
     if aio_task and not aio_task.done():
@@ -623,7 +841,7 @@ def remove_task_completely(task_id: int):
     data = load_data()
     data["tasks"] = [t for t in data["tasks"] if t["id"] != task_id]
     save_data(data)
-    asyncio.create_task(cleanup_task_dir(task_id))
+    asyncio.create_task(cleanup_dir_async(DOWNLOAD_DIR / f"task_{task_id}"))
 
 
 def format_caption_preview(cap: str) -> str:
@@ -654,6 +872,7 @@ def build_tasks_panel() -> tuple[str, InlineKeyboardMarkup]:
         return text, kb
 
     running_count = sum(1 for t in tasks if t["id"] in active_tasks)
+    now = time.time()
     lines = [
         "📋 <b>Tasks Dashboard</b>",
         f"⚡ Running: <b>{running_count}</b> | Total Saved: <b>{len(tasks)}</b>",
@@ -665,13 +884,18 @@ def build_tasks_panel() -> tuple[str, InlineKeyboardMarkup]:
         tid = t["id"]
         is_running = tid in active_tasks
         is_stopping = tid in cancelled_tasks
+        raw_status = t.get("status", "idle").lower()
+        resume_at = t.get("resume_at")
 
         if is_stopping:
             status_label = "🟡 STOPPING..."
         elif is_running:
             status_label = "🟢 RUNNING"
+        elif raw_status == "quota_paused":
+            rem = format_duration(resume_at - now) if resume_at else f"{AUTO_SYNC_HOURS:g}h"
+            status_label = f"⏳ AUTO-SYNC IN {rem}"
         else:
-            status_label = f"⚪ {t.get('status', 'idle').upper()}"
+            status_label = f"⚪ {raw_status.upper()}"
 
         live_info = task_live_status.get(tid, f"Sent: {len(t.get('uploaded', []))} files")
 
@@ -685,9 +909,15 @@ def build_tasks_panel() -> tuple[str, InlineKeyboardMarkup]:
                 InlineKeyboardButton(f"🛑 Stop #{tid}", callback_data=f"cancel_task_{tid}"),
                 InlineKeyboardButton(f"🗑️ Remove #{tid}", callback_data=f"remove_task_{tid}")
             ])
+        elif raw_status == "quota_paused":
+            buttons.append([
+                InlineKeyboardButton(f"▶️ Sync Now #{tid}", callback_data=f"resume_task_{tid}"),
+                InlineKeyboardButton(f"⏹️ Off Auto #{tid}", callback_data=f"stop_autosync_{tid}"),
+                InlineKeyboardButton(f"🗑️ Del #{tid}", callback_data=f"remove_task_{tid}")
+            ])
         else:
             buttons.append([
-                InlineKeyboardButton(f"▶️ Run #{tid}", callback_data=f"resume_task_{tid}"),
+                InlineKeyboardButton(f"▶️ Run / Sync #{tid}", callback_data=f"resume_task_{tid}"),
                 InlineKeyboardButton(f"🗑️ Remove #{tid}", callback_data=f"remove_task_{tid}")
             ])
 
@@ -704,7 +934,7 @@ def build_tasks_panel() -> tuple[str, InlineKeyboardMarkup]:
     return full_text, InlineKeyboardMarkup(buttons)
 
 
-# --- REUSABLE UI HELPERS ---
+# --- UI HELPERS ---
 
 async def send_caption_prompt(user_id: int, reply_target):
     user_states[user_id] = {"step": "editing_global_caption"}
@@ -723,8 +953,7 @@ async def send_caption_prompt(user_id: int, reply_target):
         f"<i>(Ye caption sabhi tasks aur channels par ek saath apply hoga)</i>\n\n"
         f"• Abhi set hai: <code>{esc(preview)}</code>\n\n"
         f"Naya Global Caption likh kar bhejein:\n"
-        f"• Variables: <code>{{filename}}</code>, <code>{{name}}</code>, <code>{{size}}</code>\n"
-        f"• Example: <code>🎬 {{name}} | {{size}}\n📢 @YourChannel</code>",
+        f"• Variables: <code>{{filename}}</code>, <code>{{name}}</code>, <code>{{size}}</code>",
         parse_mode=enums.ParseMode.HTML,
         reply_markup=kb
     )
@@ -769,16 +998,17 @@ async def start_cmd(_, message):
         ],
         [
             InlineKeyboardButton("✏️ Global Caption", callback_data="open_caption_menu"),
-            InlineKeyboardButton("🔄 Sync All", callback_data="run_sync_btn")
+            InlineKeyboardButton("🔄 Sync All Now", callback_data="run_sync_btn")
         ]
     ])
     await message.reply_text(
-        f"<b>MEGA to Telegram Auto-Uploader</b>\n\n"
-        f"📝 <b>Current Global Caption:</b> <code>{esc(global_cap)}</code>\n\n"
+        f"<b>MEGA to Telegram Auto-Uploader (Auto-Sync Mode)</b>\n\n"
+        f"📝 <b>Global Caption:</b> <code>{esc(global_cap)}</code>\n"
+        f"🤖 <b>Auto-Sync Cooldown:</b> Every <b>{AUTO_SYNC_HOURS:g} hours</b> on 5 GB limit\n\n"
         f"• <code>/add</code> — Naya MEGA link aur target channel add karein\n"
-        f"• <code>/tasks</code> — Saare running/saved tasks dekhein aur remove karein\n"
-        f"• <code>/caption</code> — Sabhi uploads ke liye ek Global Caption set karein\n"
-        f"• <code>/sync</code> — Sabhi pending tasks ko ek saath chalayein",
+        f"• <code>/tasks</code> — Live progress aur Auto-Sync countdown dekhein\n"
+        f"• <code>/sync</code> — Abhi turant pending files check/resume karein\n"
+        f"• <code>/caption</code> — Global Caption set/edit karein",
         parse_mode=enums.ParseMode.HTML,
         reply_markup=kb
     )
@@ -794,7 +1024,7 @@ async def tasks_cmd(_, message):
 @app.on_callback_query(filters.regex("^open_tasks_panel$") & filters.user(ADMIN_ID))
 async def tasks_panel_cb(_, query):
     user_states.pop(query.from_user.id, None)
-    await query.answer("Refreshing tasks...")
+    await query.answer("Refreshing...")
     text, kb = build_tasks_panel()
 
     if query.message and query.message.id in active_status_msg_ids:
@@ -805,6 +1035,16 @@ async def tasks_panel_cb(_, query):
             disable_web_page_preview=True
         )
     else:
+        await safe_edit(query.message, text, reply_markup=kb)
+
+
+@app.on_callback_query(filters.regex(r"^stop_autosync_(\d+)$") & filters.user(ADMIN_ID))
+async def stop_autosync_cb(_, query):
+    task_id = int(query.data.split("_")[-1])
+    update_task_state(task_id, status="cancelled", clear_resume=True)
+    await query.answer(f"⏹️ Task #{task_id} ka Auto-Sync band kar diya gaya.")
+    if query.message and query.message.id not in active_status_msg_ids:
+        text, kb = build_tasks_panel()
         await safe_edit(query.message, text, reply_markup=kb)
 
 
@@ -829,14 +1069,12 @@ async def add_cmd(_, message):
 
 @app.on_message(filters.command("caption") & filters.user(ADMIN_ID))
 async def caption_cmd(_, message):
-    # Admin ki asli user_id pass karein
     await send_caption_prompt(message.from_user.id, message)
 
 
 @app.on_callback_query(filters.regex("^open_caption_menu$") & filters.user(ADMIN_ID))
 async def open_caption_menu_cb(_, query):
     await query.answer()
-    # Yahan pehle query.message.from_user.id (bot ID) ja raha tha — ab query.from_user.id (Admin ID) jayega!
     await send_caption_prompt(query.from_user.id, query.message)
 
 
@@ -853,8 +1091,7 @@ async def set_global_cap_preset_cb(_, query):
     await safe_edit(
         query.message,
         f"✅ <b>Global Caption Update Ho Gaya!</b>\n"
-        f"• New Caption: <code>{esc(label)}</code>\n"
-        f"• Ab sabhi uploads me yahi caption lagega.",
+        f"• New Caption: <code>{esc(label)}</code>",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("📋 All Tasks", callback_data="open_tasks_panel")]
         ])
@@ -899,7 +1136,6 @@ async def handle_steps(_, message):
     state = user_states[uid]
     step = state["step"]
 
-    # Step 1: MEGA Link + Duplicate Detection Warning
     if step == "awaiting_mega":
         text = (message.text or "").strip()
         if "mega.nz" not in text and "mega.co.nz" not in text:
@@ -938,7 +1174,7 @@ async def handle_steps(_, message):
             await message.reply_text(
                 "⚠️ <b>Warning: Ye MEGA Link Pehle Se Added Hai!</b>\n\n"
                 + "\n".join(match_lines)
-                + "\n\nKya aap purane upload ko <b>Sync</b> karna chahte hain ya kisi naye channel ke liye add karna hai?",
+                + "\n\nKya aap purane upload ko <b>Sync</b> karna chahte hain ya naye channel me add karna hai?",
                 parse_mode=enums.ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup(buttons)
             )
@@ -952,7 +1188,6 @@ async def handle_steps(_, message):
             parse_mode=enums.ParseMode.HTML
         )
 
-    # Step 2: Channel ID + Instant Peer/Admin Verification
     elif step == "awaiting_channel":
         channel_id = None
         if message.forward_from_chat and message.forward_from_chat.type in (enums.ChatType.CHANNEL, enums.ChatType.SUPERGROUP):
@@ -989,14 +1224,12 @@ async def handle_steps(_, message):
             reply_markup=buttons
         )
 
-    # Global Caption Text Input
     elif step == "editing_global_caption":
         raw_text = (message.text or message.caption or "").strip()
         if not raw_text:
             await message.reply_text("⚠️ Caption text likh kar bhejein ya niche button dabayein.")
             return
 
-        # Agar user ne khud HTML tags (<b...>) nahi likhe aur Telegram UI se bold/link format kiya hai toh .html preserve karein
         if "<" in raw_text and ">" in raw_text:
             custom_caption = raw_text
         elif message.entities:
@@ -1009,8 +1242,7 @@ async def handle_steps(_, message):
         user_states.pop(uid, None)
         set_global_caption(custom_caption)
         await message.reply_text(
-            f"✅ <b>Global Caption Save Ho Gaya!</b>\n"
-            f"<i>(Ab sabhi chalte hue aur naye uploads par yahi caption lagega)</i>\n\n"
+            f"✅ <b>Global Caption Save Ho Gaya!</b>\n\n"
             f"Saved Template:\n<code>{esc(custom_caption)}</code>",
             parse_mode=enums.ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([
@@ -1049,7 +1281,7 @@ async def select_media_type(_, query):
         f"• <b>Channel:</b> <b>{esc(state.get('channel_title', ''))}</b> (<code>{state['channel_id']}</code>)\n"
         f"• <b>Filter:</b> <code>{media_type.upper()}</code>\n"
         f"• <b>Global Caption:</b> <code>{esc(global_cap)}</code>\n\n"
-        f"Upload start kar raha hoon...",
+        f"Scanning shuru ho rahi hai...",
         reply_markup=get_task_controls(new_id)
     )
     asyncio.create_task(process_task(new_task, status_msg=query.message))
@@ -1157,6 +1389,45 @@ async def sync_cmd(_, message):
     await trigger_sync_all(message)
 
 
+async def auto_sync_scheduler():
+    """
+    Har 30 second me check karta hai ki kisi quota_paused task ka cooldown poora hua ya nahi.
+    Time poora hote hi bina user input ke task ko auto-resume karta hai.
+    """
+    await asyncio.sleep(5)
+    while True:
+        try:
+            now = time.time()
+            data = load_data()
+            for task in data.get("tasks", []):
+                tid = task["id"]
+                if tid in active_tasks or tid in deleted_tasks:
+                    continue
+                if task.get("status") != "quota_paused":
+                    continue
+
+                resume_at = task.get("resume_at")
+                if not resume_at:
+                    # Agar purane save me resume_at missing ho toh abhi se cooldown set karein
+                    schedule_auto_sync(tid)
+                    continue
+
+                if now >= float(resume_at):
+                    status_msg = await app.send_message(
+                        ADMIN_ID,
+                        f"🤖 <b>Auto-Sync Triggered!</b>\n"
+                        f"Cooldown poora ho gaya hai — <b>Task #{tid}</b> ko wahi se resume kar raha hoon...",
+                        parse_mode=enums.ParseMode.HTML,
+                        reply_markup=get_task_controls(tid)
+                    )
+                    asyncio.create_task(process_task(task, status_msg=status_msg))
+                    await asyncio.sleep(2)
+        except Exception as e:
+            print(f"[Auto-Sync Scheduler Warning] {e}")
+
+        await asyncio.sleep(30)
+
+
 async def resume_interrupted_tasks():
     await asyncio.sleep(3)
     data = load_data()
@@ -1186,15 +1457,16 @@ async def main():
     await app.set_bot_commands([
         BotCommand("start", "Bot dashboard aur quick buttons kholein"),
         BotCommand("add", "Naya MEGA link aur target channel add karein"),
-        BotCommand("tasks", "Saare running/saved tasks dekhein aur remove karein"),
+        BotCommand("tasks", "Saare running/auto-sync tasks dekhein aur manage karein"),
+        BotCommand("sync", "Sabhi pending tasks ko abhi turant run/resume karein"),
         BotCommand("caption", "Sabhi tasks ke liye Global Caption set karein"),
-        BotCommand("sync", "Sabhi pending tasks ko run/resume karein"),
         BotCommand("cancel", "Chalte hue task ko turant stop karein"),
         BotCommand("delete", "Task aur cache permanently hatayein"),
     ])
 
-    print("✅ Bot chalu ho gaya hai (Fixed Global Caption + Duplicate Link Warning + Auto-Resume)...")
+    print(f"✅ Bot chalu ho gaya hai (1-by-1 Streaming + Auto-Sync every {AUTO_SYNC_HOURS:g}h)...")
     asyncio.create_task(resume_interrupted_tasks())
+    asyncio.create_task(auto_sync_scheduler())
     await idle()
     await app.stop()
 
