@@ -90,6 +90,22 @@ def esc(text) -> str:
     return html.escape(str(text))
 
 
+def is_mega_quota_error(text: str) -> bool:
+    """
+    Sirf asli MEGA HTTP 509 / bandwidth error strings match karta hai,
+    taaki '(509).mp4' jaise filenames par false alarm na aaye.
+    """
+    low = text.lower()
+    return any(sig in low for sig in (
+        "returned 509",
+        "error 509",
+        "http 509",
+        "509 bandwidth",
+        "bandwidth limit",
+        "over quota",
+    ))
+
+
 def is_folder_link(mega_url: str) -> bool:
     low = mega_url.lower()
     return "/folder/" in low or "#f!" in low
@@ -322,7 +338,6 @@ async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[int | None,
     """
     Folder link ke liye `megatools dl --choose-files` chala kar 0 MB bandwidth me
     saari files ke (choice_number, relative_path) nikalta hai.
-    Single file link ke liye [(None, "__single_file__")] return karta hai.
     """
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
@@ -349,16 +364,16 @@ async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[int | None,
     async def read_stream(stream, sink: list, stop_on_prompt: bool = False):
         while True:
             try:
-                chunk = await stream.read(1024)
+                chunk = await stream.read(2048)
             except Exception:
                 break
             if not chunk:
                 break
             sink.append(chunk.decode(errors="ignore"))
             if stop_on_prompt:
-                joined = "".join(sink).lower()
-                if "enter numbers" in joined or "choose" in joined:
-                    # List mil chuki hai — turant process kill karein taaki 0 byte download ho
+                # Sirf aakhiri 300 chars check karein taaki full list aane ke baad hi stop ho
+                tail = "".join(sink)[-300:].lower()
+                if "enter numbers of files" in tail or "type 'all'" in tail:
                     kill_process_safe(proc)
                     break
 
@@ -366,7 +381,7 @@ async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[int | None,
     t_err = asyncio.create_task(read_stream(proc.stderr, err_chunks, stop_on_prompt=False))
 
     try:
-        await asyncio.wait_for(asyncio.gather(t_out, t_err), timeout=90)
+        await asyncio.wait_for(asyncio.gather(t_out, t_err), timeout=120)
     except asyncio.TimeoutError:
         kill_process_safe(proc)
     finally:
@@ -383,10 +398,6 @@ async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[int | None,
 
     out_text = "".join(out_chunks)
     err_text = "".join(err_chunks)
-    combined_low = (out_text + "\n" + err_text).lower()
-
-    if "509" in combined_low or "bandwidth" in combined_low or "over quota" in combined_low:
-        raise Quota509Error("MEGA IP bandwidth limit (~5 GB) abhi active hai.")
 
     items = []
     for raw_line in out_text.splitlines():
@@ -399,11 +410,14 @@ async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[int | None,
             continue
         items.append((choice_idx, rel_path))
 
-    if not items:
-        err_msg = err_text.strip() or out_text.strip() or "Folder khali hai ya link invalid/private hai"
-        raise RuntimeError(err_msg[:300])
+    if items:
+        return items
 
-    return items
+    if is_mega_quota_error(err_text):
+        raise Quota509Error(f"MEGA Server Error: {err_text.strip()[:160]}")
+
+    err_msg = err_text.strip() or out_text.strip() or "Folder khali hai ya link invalid/private hai"
+    raise RuntimeError(err_msg[:300])
 
 
 async def download_single_file(
@@ -418,7 +432,7 @@ async def download_single_file(
 ) -> str:
     """
     Sirf 1 file download karta hai (--choose-files se specific index bhej kar).
-    Agar HTTP 509 aaye ya 45s stall ho toh Quota509Error raise karta hai.
+    Asli HTTP 509 ya stall hone par actual reason ke saath Quota509Error raise karta hai.
     """
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
@@ -447,24 +461,26 @@ async def download_single_file(
 
     stop_event = asyncio.Event()
     hit_509 = False
+    quota_reason = ""
     stalled = False
     stderr_lines = []
 
-    async def watch_stderr():
-        nonlocal hit_509
+    async def watch_stream(stream, collect_err: bool = False):
+        nonlocal hit_509, quota_reason
         while not stop_event.is_set():
             try:
-                line = await proc.stderr.readline()
+                line = await stream.readline()
             except Exception:
                 break
             if not line:
                 break
             decoded = line.decode(errors="ignore").strip()
             if decoded:
-                stderr_lines.append(decoded)
-                low = decoded.lower()
-                if "509" in low or "bandwidth" in low or "over quota" in low:
+                if collect_err:
+                    stderr_lines.append(decoded)
+                if is_mega_quota_error(decoded):
                     hit_509 = True
+                    quota_reason = decoded[:160]
                     kill_process_safe(proc)
                     break
 
@@ -485,29 +501,35 @@ async def download_single_file(
             if cur_bytes > last_bytes:
                 last_bytes = cur_bytes
                 last_growth = now
-            elif (now - last_growth) >= 45:
-                stalled = True
-                kill_process_safe(proc)
-                break
+            else:
+                # Folder metadata decrypt ke liye 120s, download shuru hone ke baad 60s stall limit
+                stall_limit = 120 if cur_bytes == 0 else 60
+                if (now - last_growth) >= stall_limit:
+                    stalled = True
+                    kill_process_safe(proc)
+                    break
 
             speed = cur_bytes / max(now - start_t, 0.1)
             task_live_status[task_id] = f"⬇️ File {file_idx}/{total_files} ({format_bytes(cur_bytes)})"
 
+            status_note = "<i>(Connecting & decrypting MEGA link...)</i>" if cur_bytes == 0 else f"⚡ Speed: <code>{format_bytes(speed)}/s</code>"
             text = (
                 f"⬇️ <b>Task #{task_id}</b> | Downloading <b>{file_idx}/{total_files}</b>\n"
                 f"📄 <code>{esc(file_label)}</code>\n\n"
                 f"📦 Downloaded: <code>{format_bytes(cur_bytes)}</code>\n"
-                f"⚡ Speed: <code>{format_bytes(speed)}/s</code>"
+                f"{status_note}"
             )
             await safe_edit(status_msg, text, reply_markup=get_task_controls(task_id))
 
-    t_err = asyncio.create_task(watch_stderr())
+    t_out = asyncio.create_task(watch_stream(proc.stdout, collect_err=False))
+    t_err = asyncio.create_task(watch_stream(proc.stderr, collect_err=True))
     t_mon = asyncio.create_task(monitor_single_dl())
 
     try:
         await proc.wait()
     finally:
         stop_event.set()
+        t_out.cancel()
         t_err.cancel()
         t_mon.cancel()
         running_processes.pop(task_id, None)
@@ -521,10 +543,10 @@ async def download_single_file(
                 return os.path.join(root, f)
 
     if hit_509:
-        raise Quota509Error("MEGA free IP bandwidth limit (~5 GB) hit ho gayi hai.")
+        raise Quota509Error(f"MEGA Server Error: {quota_reason}")
 
     if stalled:
-        raise Quota509Error("Download 45s se stall ho gaya (MEGA free IP limit ya network block).")
+        raise Quota509Error("Download stall ho gaya (60s+ se koi naya byte nahi aaya).")
 
     err_msg = " | ".join(stderr_lines[-2:]) if stderr_lines else "File download failed"
     raise RuntimeError(err_msg[:250])
@@ -728,6 +750,15 @@ async def process_task(task: dict, status_msg=None):
             )
             return
 
+        await safe_edit(
+            status_msg,
+            f"✅ <b>Scan Complete!</b>\n"
+            f"• Folder me total files: <b>{len(all_items)}</b>\n"
+            f"• Matching <b>{media_type.upper()}</b> pending: <b>{total_pending}</b>\n\n"
+            f"File 1/{total_pending} download shuru kar raha hoon...",
+            reply_markup=get_task_controls(task_id)
+        )
+
         # Step 2: 1-by-1 Download -> Upload -> Delete Loop
         for idx, (choice_num, rel_path, kind) in enumerate(pending_items, start=1):
             if task_id in cancelled_tasks or task_id in deleted_tasks:
@@ -799,12 +830,13 @@ async def process_task(task: dict, status_msg=None):
                 remaining_after = total_pending - (idx - 1)
                 await safe_edit(
                     status_msg,
-                    f"⏸️ <b>Task #{task_id} — Auto-Sync Scheduled (~5 GB Limit)</b>\n\n"
-                    f"⚠️ {esc(q_err)}\n"
+                    f"⏸️ <b>Task #{task_id} — Auto-Sync Scheduled</b>\n\n"
+                    f"• <b>Reason:</b> <code>{esc(q_err)}</code>\n"
                     f"• Is batch me uploaded: <b>{sent_count}</b> files\n"
                     f"• Total uploaded so far: <b>{len(uploaded_list)}</b> files\n"
                     f"• Baaki pending: <b>{remaining_after}</b> files\n\n"
-                    f"🤖 <b>Auto-Sync Active:</b> Bot khud <b>{wait_str}</b> baad yahin se upload resume karega.",
+                    f"🤖 <b>Auto-Sync Active:</b> Bot khud <b>{wait_str}</b> baad yahin se resume karega.\n"
+                    f"<i>(Live countdown dekhne ke liye niche 'All Tasks' dabayein)</i>",
                     reply_markup=InlineKeyboardMarkup([
                         [
                             InlineKeyboardButton("▶️ Sync Now", callback_data=f"resume_task_{task_id}"),
@@ -862,8 +894,9 @@ async def process_task(task: dict, status_msg=None):
         await safe_edit(
             status_msg,
             f"⏸️ <b>Task #{task_id} — Auto-Sync Scheduled</b>\n\n"
-            f"⚠️ {esc(q_err)}\n"
-            f"🤖 Bot khud <b>{wait_str}</b> baad dobara try karega.",
+            f"• <b>Reason:</b> <code>{esc(q_err)}</code>\n"
+            f"🤖 Bot khud <b>{wait_str}</b> baad dobara try karega.\n"
+            f"<i>(Live countdown dekhne ke liye 'All Tasks' dabayein)</i>",
             reply_markup=InlineKeyboardMarkup([
                 [
                     InlineKeyboardButton("▶️ Sync Now", callback_data=f"resume_task_{task_id}"),
@@ -1533,7 +1566,7 @@ async def main():
         BotCommand("delete", "Task aur cache permanently hatayein"),
     ])
 
-    print(f"✅ Bot chalu ho gaya hai (1-by-1 --choose-files Streaming + Auto-Sync every {AUTO_SYNC_HOURS:g}h)...")
+    print(f"✅ Bot chalu ho gaya hai (Fixed 509 Detection + 1-by-1 Streaming + Auto-Sync)...")
     asyncio.create_task(resume_interrupted_tasks())
     asyncio.create_task(auto_sync_scheduler())
     await idle()
