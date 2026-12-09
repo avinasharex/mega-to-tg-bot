@@ -1,0 +1,12 @@
+.env
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.session
+*.session-journal
+mappings.json
+mappings.json.tmp
+temp_downloads/
+*.exe
+!megatools.exe
