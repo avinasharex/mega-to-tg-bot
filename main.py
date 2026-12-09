@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import html
 import time
@@ -55,6 +56,11 @@ DOWNLOAD_DIR = BASE_DIR / "temp_downloads"
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".m4v"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 
+# megatools --choose-files output line parser: e.g. "12: Folder/video (1).mp4 (450.2 MiB)"
+CHOOSE_LINE_RE = re.compile(
+    r"^\s*(\d+)\s*[:.)]\s*(.+?)(?:\s+\(\d+(?:\.\d+)?\s*[KMGT]?i?B\))?\s*$"
+)
+
 app = Client(
     str(BASE_DIR / "mega_to_tg_bot"),
     api_id=API_ID,
@@ -82,6 +88,11 @@ class Quota509Error(Exception):
 
 def esc(text) -> str:
     return html.escape(str(text))
+
+
+def is_folder_link(mega_url: str) -> bool:
+    low = mega_url.lower()
+    return "/folder/" in low or "#f!" in low
 
 
 def normalize_mega_url(url: str) -> str:
@@ -307,44 +318,86 @@ def kill_process_safe(proc):
             pass
 
 
-async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[str, str]]:
+async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[int | None, str]]:
     """
-    `megatools dl --list <mega_url>` chalata hai (0 MB download quota use hota hai).
+    Folder link ke liye `megatools dl --choose-files` chala kar 0 MB bandwidth me
+    saari files ke (choice_number, relative_path) nikalta hai.
+    Single file link ke liye [(None, "__single_file__")] return karta hai.
     """
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
 
-    cmd = get_megatools_base_cmd() + ["--list", mega_url]
+    if not is_folder_link(mega_url):
+        return [(None, "__single_file__")]
+
+    scan_dir = DOWNLOAD_DIR / f"scan_{task_id}"
+    await cleanup_dir_async(scan_dir)
+    os.makedirs(scan_dir, exist_ok=True)
+
+    cmd = get_megatools_base_cmd() + ["--choose-files", "--no-progress", "--path", str(scan_dir), mega_url]
     proc = await asyncio.create_subprocess_exec(
         *cmd,
+        stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE
     )
     running_processes[task_id] = proc
+
+    out_chunks = []
+    err_chunks = []
+
+    async def read_stream(stream, sink: list, stop_on_prompt: bool = False):
+        while True:
+            try:
+                chunk = await stream.read(1024)
+            except Exception:
+                break
+            if not chunk:
+                break
+            sink.append(chunk.decode(errors="ignore"))
+            if stop_on_prompt:
+                joined = "".join(sink).lower()
+                if "enter numbers" in joined or "choose" in joined:
+                    # List mil chuki hai — turant process kill karein taaki 0 byte download ho
+                    kill_process_safe(proc)
+                    break
+
+    t_out = asyncio.create_task(read_stream(proc.stdout, out_chunks, stop_on_prompt=True))
+    t_err = asyncio.create_task(read_stream(proc.stderr, err_chunks, stop_on_prompt=False))
+
     try:
-        stdout, stderr = await proc.communicate()
+        await asyncio.wait_for(asyncio.gather(t_out, t_err), timeout=90)
+    except asyncio.TimeoutError:
+        kill_process_safe(proc)
     finally:
+        kill_process_safe(proc)
+        try:
+            await proc.wait()
+        except Exception:
+            pass
         running_processes.pop(task_id, None)
+        await cleanup_dir_async(scan_dir)
 
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
 
-    out_text = stdout.decode(errors="ignore")
-    err_text = stderr.decode(errors="ignore")
+    out_text = "".join(out_chunks)
+    err_text = "".join(err_chunks)
+    combined_low = (out_text + "\n" + err_text).lower()
 
-    if "509" in err_text.lower() or "bandwidth" in err_text.lower() or "over quota" in err_text.lower():
+    if "509" in combined_low or "bandwidth" in combined_low or "over quota" in combined_low:
         raise Quota509Error("MEGA IP bandwidth limit (~5 GB) abhi active hai.")
 
     items = []
     for raw_line in out_text.splitlines():
-        line = raw_line.strip()
-        if not line or not line.startswith("http") or " " not in line:
+        m = CHOOSE_LINE_RE.match(raw_line)
+        if not m:
             continue
-        item_link, rel_path = line.split(" ", 1)
-        rel_path = rel_path.strip().replace("\\", "/")
+        choice_idx = int(m.group(1))
+        rel_path = m.group(2).strip().replace("\\", "/")
         if not rel_path or rel_path.endswith("/"):
             continue
-        items.append((item_link.strip(), rel_path))
+        items.append((choice_idx, rel_path))
 
     if not items:
         err_msg = err_text.strip() or out_text.strip() or "Folder khali hai ya link invalid/private hai"
@@ -355,7 +408,8 @@ async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[str, str]]:
 
 async def download_single_file(
     task_id: int,
-    file_url: str,
+    mega_url: str,
+    choice_num: int | None,
     target_dir: str,
     file_label: str,
     file_idx: int,
@@ -363,20 +417,33 @@ async def download_single_file(
     status_msg=None
 ) -> str:
     """
-    Sirf 1 file download karta hai. Agar HTTP 509 aaye ya 45s stall ho toh Quota509Error raise karta hai.
+    Sirf 1 file download karta hai (--choose-files se specific index bhej kar).
+    Agar HTTP 509 aaye ya 45s stall ho toh Quota509Error raise karta hai.
     """
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
 
     os.makedirs(target_dir, exist_ok=True)
-    cmd = get_megatools_base_cmd() + ["--path", target_dir, file_url]
+    cmd = get_megatools_base_cmd()
+    if choice_num is not None:
+        cmd.append("--choose-files")
+    cmd.extend(["--path", target_dir, mega_url])
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
+        stdin=asyncio.subprocess.PIPE if choice_num is not None else None,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE
     )
     running_processes[task_id] = proc
+
+    if choice_num is not None and proc.stdin:
+        try:
+            proc.stdin.write(f"{choice_num}\n".encode())
+            await proc.stdin.drain()
+            proc.stdin.close()
+        except Exception:
+            pass
 
     stop_event = asyncio.Event()
     hit_509 = False
@@ -629,16 +696,19 @@ async def process_task(task: dict, status_msg=None):
             reply_markup=get_task_controls(task_id)
         )
 
-        # Step 1: Bina download kiye poore folder ki file list aur individual links nikalein
+        # Step 1: Bina download kiye folder ke andar ki saari files ke index numbers aur paths nikalein
         all_items = await list_mega_items(task_id, mega_url)
 
         pending_items = []
-        for item_url, rel_path in all_items:
+        for choice_num, rel_path in all_items:
             if rel_path in uploaded_list:
+                continue
+            if rel_path == "__single_file__":
+                pending_items.append((None, rel_path, None))
                 continue
             kind = filter_ext_by_media_type(rel_path, media_type)
             if kind:
-                pending_items.append((item_url, rel_path, kind))
+                pending_items.append((choice_num, rel_path, kind))
 
         pending_items.sort(key=lambda x: x[1])
         total_pending = len(pending_items)
@@ -659,27 +729,31 @@ async def process_task(task: dict, status_msg=None):
             return
 
         # Step 2: 1-by-1 Download -> Upload -> Delete Loop
-        for idx, (item_url, rel_path, kind) in enumerate(pending_items, start=1):
+        for idx, (choice_num, rel_path, kind) in enumerate(pending_items, start=1):
             if task_id in cancelled_tasks or task_id in deleted_tasks:
                 raise TaskCancelledError()
 
-            file_name = Path(rel_path).name
+            display_name = "MEGA File" if rel_path == "__single_file__" else Path(rel_path).name
             item_dir = task_root_dir / f"item_{idx}"
             await cleanup_dir_async(item_dir)
 
             try:
                 downloaded_path = await download_single_file(
                     task_id=task_id,
-                    file_url=item_url,
+                    mega_url=mega_url,
+                    choice_num=choice_num,
                     target_dir=str(item_dir),
-                    file_label=file_name,
+                    file_label=display_name,
                     file_idx=idx,
                     total_files=total_pending,
                     status_msg=status_msg
                 )
 
-                # Agar VIDEO mode selected hai aur file ke andar fake .mp4 image header hai toh skip karein
-                if media_type == "video" and is_real_image_header(downloaded_path):
+                file_name = Path(downloaded_path).name
+                actual_kind = kind or filter_ext_by_media_type(file_name, media_type)
+
+                # Non-matching file ya fake .mp4 image header skip karein
+                if not actual_kind or (media_type == "video" and is_real_image_header(downloaded_path)):
                     uploaded_list.add(rel_path)
                     update_task_state(task_id, status="running", uploaded_list=uploaded_list)
                     await cleanup_dir_async(item_dir)
@@ -701,12 +775,12 @@ async def process_task(task: dict, status_msg=None):
                 )
 
                 try:
-                    await upload_media_file(channel_id, downloaded_path, final_caption, kind, progress_cb)
+                    await upload_media_file(channel_id, downloaded_path, final_caption, actual_kind, progress_cb)
                 except FloodWait as e:
                     await asyncio.sleep(e.value)
                     if task_id in cancelled_tasks or task_id in deleted_tasks:
                         raise TaskCancelledError()
-                    await upload_media_file(channel_id, downloaded_path, final_caption, kind, progress_cb)
+                    await upload_media_file(channel_id, downloaded_path, final_caption, actual_kind, progress_cb)
 
                 uploaded_list.add(rel_path)
                 update_task_state(task_id, status="running", uploaded_list=uploaded_list)
@@ -730,7 +804,7 @@ async def process_task(task: dict, status_msg=None):
                     f"• Is batch me uploaded: <b>{sent_count}</b> files\n"
                     f"• Total uploaded so far: <b>{len(uploaded_list)}</b> files\n"
                     f"• Baaki pending: <b>{remaining_after}</b> files\n\n"
-                    f"🤖 <b>Auto-Sync Active:</b> Bot khud <b>{wait_str}</b> baad yahin se upload resume karega (aapko kuch dabane ki zaroorat nahi).",
+                    f"🤖 <b>Auto-Sync Active:</b> Bot khud <b>{wait_str}</b> baad yahin se upload resume karega.",
                     reply_markup=InlineKeyboardMarkup([
                         [
                             InlineKeyboardButton("▶️ Sync Now", callback_data=f"resume_task_{task_id}"),
@@ -750,7 +824,7 @@ async def process_task(task: dict, status_msg=None):
                 )
                 return
             except Exception as file_err:
-                print(f"Skipping file {file_name} due to error: {file_err}")
+                print(f"Skipping file {display_name} due to error: {file_err}")
                 await cleanup_dir_async(item_dir)
 
         if task_id not in deleted_tasks:
@@ -1390,10 +1464,6 @@ async def sync_cmd(_, message):
 
 
 async def auto_sync_scheduler():
-    """
-    Har 30 second me check karta hai ki kisi quota_paused task ka cooldown poora hua ya nahi.
-    Time poora hote hi bina user input ke task ko auto-resume karta hai.
-    """
     await asyncio.sleep(5)
     while True:
         try:
@@ -1408,7 +1478,6 @@ async def auto_sync_scheduler():
 
                 resume_at = task.get("resume_at")
                 if not resume_at:
-                    # Agar purane save me resume_at missing ho toh abhi se cooldown set karein
                     schedule_auto_sync(tid)
                     continue
 
@@ -1464,7 +1533,7 @@ async def main():
         BotCommand("delete", "Task aur cache permanently hatayein"),
     ])
 
-    print(f"✅ Bot chalu ho gaya hai (1-by-1 Streaming + Auto-Sync every {AUTO_SYNC_HOURS:g}h)...")
+    print(f"✅ Bot chalu ho gaya hai (1-by-1 --choose-files Streaming + Auto-Sync every {AUTO_SYNC_HOURS:g}h)...")
     asyncio.create_task(resume_interrupted_tasks())
     asyncio.create_task(auto_sync_scheduler())
     await idle()
