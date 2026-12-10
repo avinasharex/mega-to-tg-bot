@@ -319,7 +319,7 @@ def get_folder_stats(folder: str) -> tuple[int, int]:
             fp = os.path.join(root, f)
             try:
                 total_size += os.path.getsize(fp)
-                if not f.startswith(".megatools") and not f.startswith(".megatmp"):
+                if not f.startswith(".megatools") and not f.startswith(".megatmp") and not f.endswith(".thumb.jpg"):
                     file_count += 1
             except OSError:
                 pass
@@ -365,10 +365,6 @@ def parse_choose_files_tree(raw_output: str) -> list[tuple[int, str]]:
 
 
 async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[int | None, str]]:
-    """
-    `megatools dl --choose-files` ko `0\n` input ke saath chalata hai taaki megatools
-    poori file tree flush karke bina 1 byte download kiye cleanly exit ho jaye.
-    """
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
 
@@ -435,9 +431,6 @@ async def download_single_file(
     total_files: int,
     status_msg=None
 ) -> str:
-    """
-    Sirf 1 file download karta hai (--choose-files me index bhej kar aur stdin open rakh kar).
-    """
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
 
@@ -455,7 +448,6 @@ async def download_single_file(
     )
     running_processes[task_id] = proc
 
-    # Choice number likh kar drain karein, lekin stdin ko close na karein jab tak megatools read na kar le
     if choice_num is not None and proc.stdin:
         try:
             proc.stdin.write(f"{choice_num}\n".encode())
@@ -551,7 +543,7 @@ async def download_single_file(
 
     for root, _, files in os.walk(target_dir):
         for f in files:
-            if not f.startswith(".megatools") and not f.startswith(".megatmp"):
+            if not f.startswith(".megatools") and not f.startswith(".megatmp") and not f.endswith(".thumb.jpg"):
                 return os.path.join(root, f)
 
     if hit_509:
@@ -614,6 +606,78 @@ def build_final_caption(template: str, file_name: str, file_size: int) -> str:
     return result[:1024]
 
 
+async def extract_video_metadata_and_thumb(video_path: str) -> tuple[int, int, int, str | None]:
+    """
+    ffprobe aur ffmpeg se video ki asli duration, width, height, aur 320px JPEG thumbnail
+    nikalta hai taaki Telegram par 0:00 ya black thumbnail na dikhe.
+    """
+    duration = 0
+    width = 0
+    height = 0
+    thumb_path = None
+
+    if shutil.which("ffprobe"):
+        try:
+            probe_cmd = [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height,duration:format=duration",
+                "-of", "json",
+                video_path
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *probe_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+            info = json.loads(stdout.decode(errors="ignore"))
+            streams = info.get("streams") or []
+            fmt = info.get("format") or {}
+
+            if streams:
+                width = int(streams[0].get("width") or 0)
+                height = int(streams[0].get("height") or 0)
+                raw_dur = streams[0].get("duration") or fmt.get("duration") or 0
+            else:
+                raw_dur = fmt.get("duration") or 0
+
+            try:
+                duration = int(float(raw_dur))
+            except (ValueError, TypeError):
+                duration = 0
+        except Exception as e:
+            print(f"[ffprobe warning] {e}")
+
+    if shutil.which("ffmpeg"):
+        try:
+            candidate_thumb = f"{video_path}.thumb.jpg"
+            seek_sec = min(3, max(1, duration // 5)) if duration >= 4 else 0
+            thumb_cmd = [
+                "ffmpeg",
+                "-y",
+                "-ss", str(seek_sec),
+                "-i", video_path,
+                "-vframes", "1",
+                "-vf", "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
+                "-q:v", "5",
+                candidate_thumb
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *thumb_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=25)
+            if os.path.exists(candidate_thumb) and os.path.getsize(candidate_thumb) > 0:
+                thumb_path = candidate_thumb
+        except Exception as e:
+            print(f"[ffmpeg thumb warning] {e}")
+
+    return duration, width, height, thumb_path
+
+
 def make_progress_callback(task_id: int, file_idx: int, total_files: int, file_name: str, status_msg):
     last_edit = 0.0
     start_time = time.time()
@@ -659,14 +723,30 @@ async def _send_with_caption_fallback(send_fn, **kwargs):
 
 async def upload_media_file(channel_id: int, file_path: str, caption: str, kind: str, progress_cb):
     if kind == "video":
-        await _send_with_caption_fallback(
-            app.send_video,
-            chat_id=channel_id,
-            video=file_path,
-            caption=caption,
-            supports_streaming=True,
-            progress=progress_cb
-        )
+        duration, width, height, thumb_path = await extract_video_metadata_and_thumb(file_path)
+        video_kwargs = {
+            "chat_id": channel_id,
+            "video": file_path,
+            "caption": caption,
+            "supports_streaming": True,
+            "progress": progress_cb,
+        }
+        if duration > 0:
+            video_kwargs["duration"] = duration
+        if width > 0 and height > 0:
+            video_kwargs["width"] = width
+            video_kwargs["height"] = height
+        if thumb_path:
+            video_kwargs["thumb"] = thumb_path
+
+        try:
+            await _send_with_caption_fallback(app.send_video, **video_kwargs)
+        finally:
+            if thumb_path and os.path.exists(thumb_path):
+                try:
+                    os.remove(thumb_path)
+                except OSError:
+                    pass
     elif kind == "image":
         try:
             await _send_with_caption_fallback(
@@ -1518,10 +1598,6 @@ async def sync_cmd(_, message):
 
 
 async def start_keepalive_http_server():
-    """
-    Lightweight HTTP server taaki Railway container ko idle samajh kar sleep na kare
-    aur 5-hour auto-sync timer background me chalta rahe.
-    """
     port = int(os.getenv("PORT", "8080"))
 
     async def handle_client(reader, writer):
@@ -1629,7 +1705,7 @@ async def main():
     ])
 
     await start_keepalive_http_server()
-    print(f"✅ Bot chalu ho gaya hai (Flushed Scan + Keep-Alive HTTP + Auto-Sync every {AUTO_SYNC_HOURS:g}h)...")
+    print(f"✅ Bot chalu ho gaya hai (Auto-Thumbnail + Real Duration + 1-by-1 Streaming)...")
     asyncio.create_task(resume_interrupted_tasks())
     asyncio.create_task(auto_sync_scheduler())
     await idle()
