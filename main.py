@@ -50,19 +50,22 @@ API_ID = int(API_ID)
 ADMIN_ID = int(ADMIN_ID)
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_FILE = BASE_DIR / "mappings.json"
+# Agar Railway par /data volume attached hai toh mappings.json wahan safe rahega
+PERSIST_DIR = Path("/data") if Path("/data").exists() and os.access("/data", os.W_OK) else BASE_DIR
+DATA_FILE = PERSIST_DIR / "mappings.json"
 DOWNLOAD_DIR = BASE_DIR / "temp_downloads"
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".m4v"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 
-# megatools --choose-files output line parser: e.g. "12: Folder/video (1).mp4 (450.2 MiB)"
-CHOOSE_LINE_RE = re.compile(
-    r"^\s*(\d+)\s*[:.)]\s*(.+?)(?:\s+\(\d+(?:\.\d+)?\s*[KMGT]?i?B\))?\s*$"
+# ANSI color codes aur megatools --choose-files tree lines parser
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+TREE_ITEM_RE = re.compile(
+    r"^([|\-+`\\/\s├└─│]*?)(\d+)\.\s+(.+?)(?:\s+\(\d+(?:\.\d+)?\s*(?:B|[KMGT]i?B)\))?\s*$"
 )
 
 app = Client(
-    str(BASE_DIR / "mega_to_tg_bot"),
+    str(PERSIST_DIR / "mega_to_tg_bot"),
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN
@@ -91,10 +94,6 @@ def esc(text) -> str:
 
 
 def is_mega_quota_error(text: str) -> bool:
-    """
-    Sirf asli MEGA HTTP 509 / bandwidth error strings match karta hai,
-    taaki '(509).mp4' jaise filenames par false alarm na aaye.
-    """
     low = text.lower()
     return any(sig in low for sig in (
         "returned 509",
@@ -170,6 +169,7 @@ def load_data() -> dict:
 
 
 def save_data(data: dict):
+    PERSIST_DIR.mkdir(parents=True, exist_ok=True)
     tmp_file = DATA_FILE.with_suffix(".json.tmp")
     with open(tmp_file, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
@@ -334,10 +334,40 @@ def kill_process_safe(proc):
             pass
 
 
+def parse_choose_files_tree(raw_output: str) -> list[tuple[int, str]]:
+    items: list[tuple[int, str]] = []
+    dir_stack: list[tuple[int, str]] = []
+
+    for raw_line in raw_output.splitlines():
+        clean_line = ANSI_ESCAPE_RE.sub("", raw_line).rstrip("\r\n")
+        m = TREE_ITEM_RE.match(clean_line)
+        if not m:
+            continue
+
+        prefix, num_str, item_name = m.group(1), m.group(2), m.group(3).strip()
+        choice_idx = int(num_str)
+        depth = len(prefix)
+
+        while dir_stack and dir_stack[-1][0] >= depth:
+            dir_stack.pop()
+
+        if item_name.endswith("/"):
+            folder_name = item_name.rstrip("/")
+            if folder_name:
+                dir_stack.append((depth, folder_name))
+            continue
+
+        parent_parts = [d[1] for d in dir_stack]
+        rel_path = "/".join(parent_parts + [item_name]).replace("\\", "/")
+        items.append((choice_idx, rel_path))
+
+    return items
+
+
 async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[int | None, str]]:
     """
-    Folder link ke liye `megatools dl --choose-files` chala kar 0 MB bandwidth me
-    saari files ke (choice_number, relative_path) nikalta hai.
+    `megatools dl --choose-files` ko `0\n` input ke saath chalata hai taaki megatools
+    poori file tree flush karke bina 1 byte download kiye cleanly exit ho jaye.
     """
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
@@ -358,65 +388,40 @@ async def list_mega_items(task_id: int, mega_url: str) -> list[tuple[int | None,
     )
     running_processes[task_id] = proc
 
-    out_chunks = []
-    err_chunks = []
-
-    async def read_stream(stream, sink: list, stop_on_prompt: bool = False):
-        while True:
-            try:
-                chunk = await stream.read(2048)
-            except Exception:
-                break
-            if not chunk:
-                break
-            sink.append(chunk.decode(errors="ignore"))
-            if stop_on_prompt:
-                # Sirf aakhiri 300 chars check karein taaki full list aane ke baad hi stop ho
-                tail = "".join(sink)[-300:].lower()
-                if "enter numbers of files" in tail or "type 'all'" in tail:
-                    kill_process_safe(proc)
-                    break
-
-    t_out = asyncio.create_task(read_stream(proc.stdout, out_chunks, stop_on_prompt=True))
-    t_err = asyncio.create_task(read_stream(proc.stderr, err_chunks, stop_on_prompt=False))
-
     try:
-        await asyncio.wait_for(asyncio.gather(t_out, t_err), timeout=120)
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+            proc.communicate(input=b"0\n"),
+            timeout=120
+        )
     except asyncio.TimeoutError:
-        kill_process_safe(proc)
-    finally:
         kill_process_safe(proc)
         try:
             await proc.wait()
         except Exception:
             pass
+        raise RuntimeError("MEGA folder scan timeout (120s). Internet ya MEGA link check karein.")
+    finally:
         running_processes.pop(task_id, None)
         await cleanup_dir_async(scan_dir)
 
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
 
-    out_text = "".join(out_chunks)
-    err_text = "".join(err_chunks)
+    out_text = stdout_bytes.decode(errors="ignore")
+    err_text = stderr_bytes.decode(errors="ignore")
+    combined_text = out_text + "\n" + err_text
 
-    items = []
-    for raw_line in out_text.splitlines():
-        m = CHOOSE_LINE_RE.match(raw_line)
-        if not m:
-            continue
-        choice_idx = int(m.group(1))
-        rel_path = m.group(2).strip().replace("\\", "/")
-        if not rel_path or rel_path.endswith("/"):
-            continue
-        items.append((choice_idx, rel_path))
-
+    items = parse_choose_files_tree(combined_text)
     if items:
         return items
 
-    if is_mega_quota_error(err_text):
-        raise Quota509Error(f"MEGA Server Error: {err_text.strip()[:160]}")
+    clean_err = ANSI_ESCAPE_RE.sub("", err_text).strip()
+    clean_out = ANSI_ESCAPE_RE.sub("", out_text).strip()
 
-    err_msg = err_text.strip() or out_text.strip() or "Folder khali hai ya link invalid/private hai"
+    if is_mega_quota_error(clean_err):
+        raise Quota509Error(f"MEGA Server Error: {clean_err[:160]}")
+
+    err_msg = clean_err or clean_out or "Folder khali hai ya link invalid/private hai"
     raise RuntimeError(err_msg[:300])
 
 
@@ -431,8 +436,7 @@ async def download_single_file(
     status_msg=None
 ) -> str:
     """
-    Sirf 1 file download karta hai (--choose-files se specific index bhej kar).
-    Asli HTTP 509 ya stall hone par actual reason ke saath Quota509Error raise karta hai.
+    Sirf 1 file download karta hai (--choose-files me index bhej kar aur stdin open rakh kar).
     """
     if task_id in cancelled_tasks or task_id in deleted_tasks:
         raise TaskCancelledError()
@@ -451,11 +455,11 @@ async def download_single_file(
     )
     running_processes[task_id] = proc
 
+    # Choice number likh kar drain karein, lekin stdin ko close na karein jab tak megatools read na kar le
     if choice_num is not None and proc.stdin:
         try:
             proc.stdin.write(f"{choice_num}\n".encode())
             await proc.stdin.drain()
-            proc.stdin.close()
         except Exception:
             pass
 
@@ -474,7 +478,7 @@ async def download_single_file(
                 break
             if not line:
                 break
-            decoded = line.decode(errors="ignore").strip()
+            decoded = ANSI_ESCAPE_RE.sub("", line.decode(errors="ignore")).strip()
             if decoded:
                 if collect_err:
                     stderr_lines.append(decoded)
@@ -502,7 +506,6 @@ async def download_single_file(
                 last_bytes = cur_bytes
                 last_growth = now
             else:
-                # Folder metadata decrypt ke liye 120s, download shuru hone ke baad 60s stall limit
                 stall_limit = 120 if cur_bytes == 0 else 60
                 if (now - last_growth) >= stall_limit:
                     stalled = True
@@ -512,7 +515,11 @@ async def download_single_file(
             speed = cur_bytes / max(now - start_t, 0.1)
             task_live_status[task_id] = f"⬇️ File {file_idx}/{total_files} ({format_bytes(cur_bytes)})"
 
-            status_note = "<i>(Connecting & decrypting MEGA link...)</i>" if cur_bytes == 0 else f"⚡ Speed: <code>{format_bytes(speed)}/s</code>"
+            status_note = (
+                "<i>(Connecting & decrypting MEGA link...)</i>"
+                if cur_bytes == 0
+                else f"⚡ Speed: <code>{format_bytes(speed)}/s</code>"
+            )
             text = (
                 f"⬇️ <b>Task #{task_id}</b> | Downloading <b>{file_idx}/{total_files}</b>\n"
                 f"📄 <code>{esc(file_label)}</code>\n\n"
@@ -532,6 +539,11 @@ async def download_single_file(
         t_out.cancel()
         t_err.cancel()
         t_mon.cancel()
+        if proc.stdin and not proc.stdin.is_closing():
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
         running_processes.pop(task_id, None)
 
     if task_id in cancelled_tasks or task_id in deleted_tasks:
@@ -1066,19 +1078,28 @@ async def send_caption_prompt(user_id: int, reply_target):
     )
 
 
-async def trigger_sync_all(reply_target):
+async def trigger_sync_all(reply_target, force_reset: bool = True):
     data = load_data()
     if not data["tasks"]:
-        await reply_target.reply_text("Sync karne ke liye koi task nahi hai.")
+        await reply_target.reply_text(
+            "⚠️ Abhi koi task saved nahi hai.\nPehle <code>/add</code> bhej kar apna MEGA link aur channel add karein.",
+            parse_mode=enums.ParseMode.HTML
+        )
         return
 
     started = 0
     for task in data["tasks"]:
-        if task["id"] not in active_tasks:
+        tid = task["id"]
+        if force_reset and tid in active_tasks:
+            trigger_cancel(tid)
+            active_tasks.discard(tid)
+            await asyncio.sleep(0.3)
+
+        if tid not in active_tasks:
             t_msg = await reply_target.reply_text(
-                f"⏳ <b>Task #{task['id']}</b> start ho raha hai...",
+                f"⏳ <b>Task #{tid}</b> start ho raha hai...",
                 parse_mode=enums.ParseMode.HTML,
-                reply_markup=get_task_controls(task["id"])
+                reply_markup=get_task_controls(tid)
             )
             asyncio.create_task(process_task(task, status_msg=t_msg))
             started += 1
@@ -1430,7 +1451,7 @@ async def resume_button_cb(_, query):
     data = load_data()
     task = next((t for t in data["tasks"] if t["id"] == task_id), None)
     if not task:
-        await query.answer("Task nahi mila.", show_alert=True)
+        await query.answer("Task nahi mila (redeploy ke baad /add se dobara add karein).", show_alert=True)
         return
 
     await query.answer(f"🔄 Task #{task_id} sync/start ho raha hai...")
@@ -1487,13 +1508,49 @@ async def delete_cmd(_, message):
 async def run_sync_cb(_, query):
     user_states.pop(query.from_user.id, None)
     await query.answer("Syncing tasks...")
-    await trigger_sync_all(query.message)
+    await trigger_sync_all(query.message, force_reset=True)
 
 
 @app.on_message(filters.command("sync") & filters.user(ADMIN_ID))
 async def sync_cmd(_, message):
     user_states.pop(message.from_user.id, None)
-    await trigger_sync_all(message)
+    await trigger_sync_all(message, force_reset=True)
+
+
+async def start_keepalive_http_server():
+    """
+    Lightweight HTTP server taaki Railway container ko idle samajh kar sleep na kare
+    aur 5-hour auto-sync timer background me chalta rahe.
+    """
+    port = int(os.getenv("PORT", "8080"))
+
+    async def handle_client(reader, writer):
+        try:
+            await reader.read(1024)
+            body = f"OK | Active Tasks: {len(active_tasks)}".encode()
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+            writer.write(resp)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    try:
+        server = await asyncio.start_server(handle_client, "0.0.0.0", port)
+        print(f"🌐 Keep-alive HTTP server listening on port {port}")
+        asyncio.create_task(server.serve_forever())
+    except Exception as e:
+        print(f"[HTTP Keep-Alive Warning] {e}")
 
 
 async def auto_sync_scheduler():
@@ -1556,6 +1613,11 @@ async def resume_interrupted_tasks():
 async def main():
     await app.start()
 
+    try:
+        await app.get_users(ADMIN_ID)
+    except Exception:
+        pass
+
     await app.set_bot_commands([
         BotCommand("start", "Bot dashboard aur quick buttons kholein"),
         BotCommand("add", "Naya MEGA link aur target channel add karein"),
@@ -1566,7 +1628,8 @@ async def main():
         BotCommand("delete", "Task aur cache permanently hatayein"),
     ])
 
-    print(f"✅ Bot chalu ho gaya hai (Fixed 509 Detection + 1-by-1 Streaming + Auto-Sync)...")
+    await start_keepalive_http_server()
+    print(f"✅ Bot chalu ho gaya hai (Flushed Scan + Keep-Alive HTTP + Auto-Sync every {AUTO_SYNC_HOURS:g}h)...")
     asyncio.create_task(resume_interrupted_tasks())
     asyncio.create_task(auto_sync_scheduler())
     await idle()
